@@ -1,6 +1,7 @@
 <#
   SIM7600 All-in-One Diagnostic & Fix
   Luis / SPARWAN — 2026
+  v2 : ajout d'un timeout dur sur l'ouverture des ports COM (fix blocage type COM3)
 #>
 
 #Requires -RunAsAdministrator
@@ -13,7 +14,7 @@ Write-Host " SIM7600 DIAGNOSTIC ALL-IN-ONE" -ForegroundColor Cyan
 Write-Host "======================================`n" -ForegroundColor Cyan
 
 # -------------------------------------------------------------
-# STEP 1 — Redémarrage des services réseau mobile
+# STEP 1 — Redemarrage des services reseau mobile
 # -------------------------------------------------------------
 Write-Host "[1/5] Redemarrage des services WWAN / PhoneSvc..." -ForegroundColor Yellow
 foreach ($svc in @("WwanSvc", "PhoneSvc", "NcbService")) {
@@ -24,6 +25,10 @@ foreach ($svc in @("WwanSvc", "PhoneSvc", "NcbService")) {
         Write-Host "  KO  $svc : $($_.Exception.Message)" -ForegroundColor Red
     }
 }
+
+# Laisser Windows relacher les ports apres le restart des services
+Write-Host "  Attente 5s (relachement des ports par Windows)..." -ForegroundColor DarkGray
+Start-Sleep -Seconds 5
 
 # -------------------------------------------------------------
 # STEP 2 — Inventaire des ports COM disponibles
@@ -38,33 +43,63 @@ $ports | ForEach-Object { Write-Host "  - $_" }
 
 # -------------------------------------------------------------
 # STEP 3 — Auto-detection du AT port (envoie "AT" et cherche "OK")
+#           Version securisee : timeout dur sur l'ouverture du port
+#           via un job, pour ne jamais bloquer sur un port verrouille
+#           ou un port NMEA/DM qui ne repond jamais.
 # -------------------------------------------------------------
 Write-Host "`n[3/5] Recherche du AT port..." -ForegroundColor Yellow
 $atPort = $null
 
 function Send-AT {
-    param($PortName, $Command, $WaitMs = 500)
-    $p = New-Object System.IO.Ports.SerialPort $PortName, $baudRate, None, 8, one
-    $p.ReadTimeout = 2000
-    $p.NewLine = "`r"
-    try {
-        $p.Open()
-        Start-Sleep -Milliseconds 100
-        $p.DiscardInBuffer()
-        $p.WriteLine($Command)
-        Start-Sleep -Milliseconds $WaitMs
-        $response = $p.ReadExisting()
-        $p.Close()
-        return $response
-    } catch {
-        if ($p.IsOpen) { $p.Close() }
-        return $null
+    param(
+        $PortName,
+        $Command,
+        $WaitMs = 500,
+        $OpenTimeoutSec = 3
+    )
+
+    $job = Start-Job -ScriptBlock {
+        param($PortName, $Command, $WaitMs, $baudRate)
+        try {
+            $p = New-Object System.IO.Ports.SerialPort $PortName, $baudRate, 'None', 8, 'One'
+            $p.ReadTimeout = 2000
+            $p.WriteTimeout = 2000
+            $p.NewLine = "`r"
+            $p.Open()
+            Start-Sleep -Milliseconds 100
+            $p.DiscardInBuffer()
+            $p.WriteLine($Command)
+            Start-Sleep -Milliseconds $WaitMs
+            $response = $p.ReadExisting()
+            $p.Close()
+            return $response
+        } catch {
+            if ($p -and $p.IsOpen) { $p.Close() }
+            return $null
+        }
+    } -ArgumentList $PortName, $Command, $WaitMs, $baudRate
+
+    $finished = Wait-Job -Job $job -Timeout $OpenTimeoutSec
+
+    if (-not $finished) {
+        Stop-Job -Job $job -ErrorAction SilentlyContinue
+        Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+        return "__TIMEOUT__"
     }
+
+    $result = Receive-Job -Job $job -ErrorAction SilentlyContinue
+    Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+    return $result
 }
 
 foreach ($portName in $ports) {
     Write-Host "  Test $portName ... " -NoNewline
-    $resp = Send-AT -PortName $portName -Command "AT"
+    $resp = Send-AT -PortName $portName -Command "AT" -OpenTimeoutSec 3
+
+    if ($resp -eq "__TIMEOUT__") {
+        Write-Host "timeout (port verrouille ou ne repond pas)" -ForegroundColor DarkRed
+        continue
+    }
     if ($resp -match "OK") {
         Write-Host "AT port trouve" -ForegroundColor Green
         $atPort = $portName
@@ -79,6 +114,8 @@ if (-not $atPort) {
     Write-Host "  - Le modem est en PID 9011 (mode par defaut). Relance ton script CUSBPIDSWITCH=9003."
     Write-Host "  - Un autre programme occupe le port (fermer PuTTY, autre PowerShell)."
     Write-Host "  - Driver SimTech HS-USB absent (verifier dans devmgmt.msc)."
+    Write-Host "  - Un port a timeout : verifier dans devmgmt.msc lequel est le vrai 'AT Port'"
+    Write-Host "    (different du port NMEA/GPS ou du port DM/diagnostic)."
     exit 1
 }
 
@@ -105,8 +142,14 @@ $results = @{}
 foreach ($cmd in $tests.Keys) {
     $desc = $tests[$cmd]
     Write-Host "`n  >>> $cmd  ($desc)" -ForegroundColor Cyan
-    $resp = Send-AT -PortName $atPort -Command $cmd -WaitMs 700
-    if ($resp) {
+    $resp = Send-AT -PortName $atPort -Command $cmd -WaitMs 700 -OpenTimeoutSec 3
+
+    if ($resp -eq "__TIMEOUT__") {
+        Write-Host "      (timeout ouverture port, reessai...)" -ForegroundColor DarkRed
+        $resp = Send-AT -PortName $atPort -Command $cmd -WaitMs 700 -OpenTimeoutSec 3
+    }
+
+    if ($resp -and $resp -ne "__TIMEOUT__") {
         $clean = ($resp -split "`r`n" | Where-Object { $_ -and $_ -notmatch "^\s*$" -and $_ -ne $cmd }) -join " | "
         Write-Host "      $clean"
         $results[$cmd] = $resp
@@ -175,7 +218,7 @@ Write-Host "======================================" -ForegroundColor Cyan
 
 if (-not $simOk) {
     Write-Host "`n> Tentative de reset logiciel du modem (AT+CFUN=1,1)..." -ForegroundColor Yellow
-    $null = Send-AT -PortName $atPort -Command "AT+CFUN=1,1" -WaitMs 1000
+    $null = Send-AT -PortName $atPort -Command "AT+CFUN=1,1" -WaitMs 1000 -OpenTimeoutSec 3
     Write-Host "  Reset envoye. Attendre ~20s que le module reboot, puis relancer le script."
     Write-Host "`n> Si SIM toujours absente apres reset :"
     Write-Host "  1. Debrancher le dongle USB, attendre 10s, rebrancher"
